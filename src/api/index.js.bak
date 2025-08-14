@@ -1,0 +1,54 @@
+// --- inside src/api/index.js ---
+app.post('/v1/posts', async (req, reply) => {
+  try {
+    const { user_id, media_r2_key, post_description, hashtag } = req.body || {};
+    if (!user_id || !media_r2_key) {
+      return reply.code(400).send({ error: 'user_id and media_r2_key required' });
+    }
+
+    // Build public URL for the original upload
+    const publicBase = process.env.R2_PUBLIC_BASE; // e.g. https://pub-xxxx.r2.dev/giggles
+    if (!publicBase) {
+      return reply.code(500).send({ error: 'server_misconfigured_missing_R2_PUBLIC_BASE' });
+    }
+    const mediaPublicUrl = `${publicBase.replace(/\/$/, '')}/${media_r2_key}`;
+
+    // Insert ONLY columns that exist in your posts table
+    const { data, error } = await supabase
+      .from('posts')
+      .insert([{
+        user_id,
+        media: mediaPublicUrl,           // <- store the public URL
+        post_description: post_description ?? null,
+        hashtag: hashtag ?? null,
+        videooptimized: false            // optional: flag starts false
+      }])
+      .select('id')
+      .single();
+
+    if (error) {
+      console.error('[supabase insert error]', error);
+      return reply.code(500).send({ error: 'db_insert_failed' });
+    }
+
+    const postId = data.id;
+
+    // Enqueue heavy work for the worker (pass the raw key for R2/HLS)
+    const job = await queue.add('post-processing', {
+      post_id: postId,
+      user_id,
+      media_r2_key,               // worker will read from R2 and produce HLS
+      source: 'api'
+    });
+
+    return reply.send({
+      ok: true,
+      postId,
+      jobId: job.id,
+      media: mediaPublicUrl
+    });
+  } catch (e) {
+    console.error('[create post fatal]', e);
+    return reply.code(500).send({ error: 'internal' });
+  }
+});
